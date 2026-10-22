@@ -12,6 +12,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.resources.Identifier;
@@ -39,7 +40,10 @@ public final class CubiomesHelper {
 
     public static net.minecraft.world.item.ItemStack convertItemStack(MemorySegment lootTableContext, MemorySegment itemStackInternal, Registry<Enchantment> enchantmentsRegistry) {
         int itemId = Cubiomes.get_global_item_id(lootTableContext, ItemStack.item(itemStackInternal));
-        Item item = ItemAndEnchantmentsPredicateArgument.ITEM_ID_TO_MC.get(itemId);
+        Item item = itemId != -1
+            ? ItemAndEnchantmentsPredicateArgument.ITEM_ID_TO_MC.get(itemId)
+            // items unknown to Cubiomes can only be identified by their name
+            : BuiltInRegistries.ITEM.getValue(Identifier.parse(Cubiomes.get_item_name(lootTableContext, ItemStack.item(itemStackInternal)).getString(0)));
         var itemStack = new net.minecraft.world.item.ItemStack(item, ItemStack.count(itemStackInternal));
         MemorySegment enchantments = ItemStack.enchantments(itemStackInternal);
         int enchantmentCount = ItemStack.enchantment_count(itemStackInternal);

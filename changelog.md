@@ -1,5 +1,8 @@
 ## Changelog
 - Fixed custom structure salts being ignored.
+- Added loot support for woodland mansions, ocean ruins and ancient cities, and extended bastion loot to all chests instead of only those of the starting piece. In 26.3, the loot of these structures is predicted using the game's own world generation code, and `/sm:locate loot` reports the exact chest positions.
+- Added `enchanted_book` to `/sm:locate loot`. As in the game, `book` now only matches books without enchantments.
+- Any item can now be used in `/sm:locate loot`.
 
 ## Mod compatibility
 |      | Mod JAR | Biomes | Structures | Loot | Ores | Slime chunks |

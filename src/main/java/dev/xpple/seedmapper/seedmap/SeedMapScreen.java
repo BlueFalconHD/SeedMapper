@@ -12,6 +12,10 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import dev.xpple.seedmapper.command.commands.LocateCommand;
 import dev.xpple.seedmapper.config.Configs;
 import dev.xpple.seedmapper.feature.StructureChecks;
+import dev.xpple.seedmapper.feature.loot.SimulatedChest;
+import dev.xpple.seedmapper.feature.loot.VanillaLootTables;
+import dev.xpple.seedmapper.feature.loot.VanillaStructureLoot;
+import dev.xpple.seedmapper.feature.loot.WorldgenContext;
 import dev.xpple.seedmapper.util.CubiomesHelper;
 import dev.xpple.seedmapper.util.ExtraComponentUtils;
 import dev.xpple.seedmapper.util.QuartPos2;
@@ -48,6 +52,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.stream.Gatherers;
 
 import static dev.xpple.seedmapper.util.ChatBuilder.*;
@@ -82,6 +87,7 @@ public class SeedMapScreen extends Screen {
 
     private @Nullable SeedMapRenderer.FeatureWidget markerWidget = null;
     private @Nullable ChestLootWidget chestLootWidget = null;
+    private @Nullable WorldgenContext worldgenContext = null;
 
     private final Registry<Enchantment> enchantmentsRegistry;
     private final Registry<MobEffect> mobEffectRegistry;
@@ -349,10 +355,14 @@ public class SeedMapScreen extends Screen {
         SeedIdentifierWithDimension seedIdentifierWithDimension = this.seedMapRenderer.getSeedMapData().getSeedIdentifierWithDimension();
         MapFeature feature = widget.feature();
         int structure = feature.getStructureId();
-        if (!LocateCommand.LOOT_SUPPORTED_STRUCTURES.contains(structure)) {
+        if (!LocateCommand.isLootSupported(structure, seedIdentifierWithDimension.version())) {
             return;
         }
         BlockPos pos = widget.featureLocation();
+        if (VanillaStructureLoot.isSupported(structure, seedIdentifierWithDimension.version())) {
+            this.showVanillaLoot(widget, structure, pos);
+            return;
+        }
         OptionalInt optionalBiome = this.seedMapRenderer.getSeedMapData().getBiome(QuartPos2.fromBlockPos(pos), SeedMapData.DEFAULT_BIOME_SCALE);
         if (optionalBiome.isEmpty()) {
             return;
@@ -406,13 +416,50 @@ public class SeedMapScreen extends Screen {
                         CubiomesHelper.setMobEffectAsLore(itemStack, itemStackInternal, this.mobEffectRegistry);
                         container.addItem(itemStack);
                     }
-                    chestLootDataList.add(new ChestLootData(structure, pieceName, chestPos, lootSeed, lootTableString, container));
+                    chestLootDataList.add(new ChestLootData(structure, pieceName, chestPos, false, OptionalLong.of(lootSeed), lootTableString, container));
                 }
             }
             if (!chestLootDataList.isEmpty()) {
                 this.chestLootWidget = new ChestLootWidget(widget.x() + widget.width() / 2, widget.y() + widget.height() / 2, chestLootDataList);
             }
         }
+    }
+
+    /**
+     * Shows the loot of a structure whose loot is predicted using vanilla world generation.
+     */
+    private void showVanillaLoot(SeedMapRenderer.FeatureWidget widget, int structure, BlockPos pos) {
+        SeedIdentifierWithDimension seedIdentifierWithDimension = this.seedMapRenderer.getSeedMapData().getSeedIdentifierWithDimension();
+        if (this.worldgenContext == null) {
+            this.worldgenContext = WorldgenContext.create(seedIdentifierWithDimension.seed(), seedIdentifierWithDimension.dimension(), seedIdentifierWithDimension.generatorFlags());
+            if (this.worldgenContext == null) {
+                return;
+            }
+        }
+        List<SimulatedChest> chests = VanillaStructureLoot.getChests(this.worldgenContext, structure, pos.getX(), pos.getZ());
+        if (chests == null || chests.isEmpty()) {
+            return;
+        }
+        List<ChestLootData> chestLootDataList = new ArrayList<>();
+        try (VanillaLootTables lootTables = new VanillaLootTables(seedIdentifierWithDimension.version())) {
+            for (SimulatedChest chest : chests) {
+                SimpleContainer container = new SimpleContainer(3 * 9);
+                MemorySegment lootTableContext = lootTables.get(chest.lootTable());
+                if (lootTableContext != null && chest.lootSeed().isPresent()) {
+                    Cubiomes.set_loot_seed(lootTableContext, chest.lootSeed().getAsLong());
+                    Cubiomes.generate_loot(lootTableContext);
+                    int lootCount = LootTableContext.generated_item_count(lootTableContext);
+                    for (int lootIdx = 0; lootIdx < lootCount; lootIdx++) {
+                        MemorySegment itemStackInternal = ItemStack.asSlice(LootTableContext.generated_items(lootTableContext), lootIdx);
+                        var itemStack = CubiomesHelper.convertItemStack(lootTableContext, itemStackInternal, this.enchantmentsRegistry);
+                        CubiomesHelper.setMobEffectAsLore(itemStack, itemStackInternal, this.mobEffectRegistry);
+                        container.addItem(itemStack);
+                    }
+                }
+                chestLootDataList.add(new ChestLootData(structure, chest.pieceName(), chest.pos(), true, chest.lootSeed(), chest.lootTable().toString(), container));
+            }
+        }
+        this.chestLootWidget = new ChestLootWidget(widget.x() + widget.width() / 2, widget.y() + widget.height() / 2, chestLootDataList);
     }
 
     private boolean handleMapMiddleClicked(MouseButtonEvent mouseButtonEvent, boolean doubleClick) {

@@ -57,7 +57,9 @@ Locates an [ore vein](https://minecraft.wiki/w/Ore_vein) closest to the player. 
 ### Loot locating
 Usage: `/sm:locate loot <amount> <item> [<enchantment conditions>]`.
 
-Locates chest loot closest to the player. All versions from 1.13 onwards are supported. SeedMapper will search through the chest loot of structures to find loot that matches the item and enchantment conditions. Note that queries for unobtainable loot and illegal enchantment combinations are not prevented by the command. If a search is taking too long, you should probably cancel it using `/sm:stoptask`.
+Locates chest loot closest to the player. All versions from 1.13 onwards are supported. SeedMapper will search through the chest loot of structures to find loot that matches the item and enchantment conditions. For example, `/sm:locate loot 1 enchanted_book with mending *` finds the closest Mending book. Note that queries for unobtainable loot and illegal enchantment combinations are not prevented by the command. If a search is taking too long, you should probably cancel it using `/sm:stoptask`.
+
+In 26.3, the chests of woodland mansions, ocean ruins, ancient cities and bastions are predicted by running the game's own structure generation, and the exact chest positions are reported. A few ancient city chests are placed after a sculk patch in the same chunk. The loot of those chests depends on the blocks of the world and cannot be predicted, so they are skipped. Chest loot of mineshafts and dungeons also depends on the blocks of the world, which is why they are not supported.
 
 ### Ore highlighting
 Usage: `/sm:highlight block <block> [<chunks>]`.

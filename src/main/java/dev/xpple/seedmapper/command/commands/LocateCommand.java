@@ -23,6 +23,10 @@ import dev.xpple.seedmapper.command.CustomClientCommandSource;
 import dev.xpple.seedmapper.command.arguments.CanyonCarverArgument;
 import dev.xpple.seedmapper.feature.StructureChecks;
 import dev.xpple.seedmapper.feature.StructureVariantFeedbackHelper;
+import dev.xpple.seedmapper.feature.loot.SimulatedChest;
+import dev.xpple.seedmapper.feature.loot.VanillaLootTables;
+import dev.xpple.seedmapper.feature.loot.VanillaStructureLoot;
+import dev.xpple.seedmapper.feature.loot.WorldgenContext;
 import dev.xpple.seedmapper.seedmap.SeedMapData;
 import dev.xpple.seedmapper.util.BiomeSeedIdentifier;
 import dev.xpple.seedmapper.util.ExtraComponentUtils;
@@ -35,6 +39,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
@@ -54,6 +59,7 @@ import java.util.Set;
 import java.util.function.ToIntBiFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.mojang.brigadier.arguments.BoolArgumentType.*;
 import static com.mojang.brigadier.arguments.IntegerArgumentType.*;
@@ -72,7 +78,13 @@ public class LocateCommand {
 
     private static final int MAX_CHUNK_RADIUS = 6400;
 
-    public static final Set<Integer> LOOT_SUPPORTED_STRUCTURES = Set.of(Cubiomes.Treasure(), Cubiomes.Desert_Pyramid(), Cubiomes.End_City(), Cubiomes.Igloo(), Cubiomes.Jungle_Pyramid(), Cubiomes.Ruined_Portal(), Cubiomes.Ruined_Portal_N(), Cubiomes.Fortress(), Cubiomes.Bastion(), Cubiomes.Outpost(), Cubiomes.Shipwreck(), Cubiomes.Stronghold(), Cubiomes.Abandoned_Camp());
+    private static final Set<Integer> CUBIOMES_LOOT_SUPPORTED_STRUCTURES = Set.of(Cubiomes.Treasure(), Cubiomes.Desert_Pyramid(), Cubiomes.End_City(), Cubiomes.Igloo(), Cubiomes.Jungle_Pyramid(), Cubiomes.Ruined_Portal(), Cubiomes.Ruined_Portal_N(), Cubiomes.Fortress(), Cubiomes.Bastion(), Cubiomes.Outpost(), Cubiomes.Shipwreck(), Cubiomes.Stronghold(), Cubiomes.Abandoned_Camp());
+
+    public static final Set<Integer> LOOT_SUPPORTED_STRUCTURES = Stream.concat(CUBIOMES_LOOT_SUPPORTED_STRUCTURES.stream(), VanillaStructureLoot.SUPPORTED_STRUCTURES.stream()).collect(Collectors.toUnmodifiableSet());
+
+    public static boolean isLootSupported(int structure, int version) {
+        return CUBIOMES_LOOT_SUPPORTED_STRUCTURES.contains(structure) || VanillaStructureLoot.isSupported(structure, version);
+    }
 
     public static void register(CommandDispatcher<FabricClientCommandSource> dispatcher) {
         dispatcher.register(literal("sm:locate")
@@ -342,7 +354,7 @@ public class LocateCommand {
         }
         int dimension = source.getDimension();
 
-        try (Arena arena = Arena.ofConfined()) {
+        try (Arena arena = Arena.ofConfined(); VanillaLootTables vanillaLootTables = new VanillaLootTables(version)) {
             MemorySegment terrainNoise = TerrainNoise.allocate(arena);
             Cubiomes.setupTerrainNoise(terrainNoise, version, source.getGeneratorFlags());
             Cubiomes.initTerrainNoise(terrainNoise, seed.seed(), dimension);
@@ -356,7 +368,16 @@ public class LocateCommand {
 
             record StructureIterationState(MemorySegment structureConfig, StructureChecks.GenerationCheck generationCheck, SpiralSpliterator iterator) {
             }
+            // structures whose loot is predicted using vanilla world generation, if their loot tables can contain the desired item
+            WorldgenContext worldgenContext = version == Cubiomes.MC_NEWEST() ? WorldgenContext.create(seed.seed(), dimension, source.getGeneratorFlags()) : null;
+            Set<Integer> vanillaStructures = worldgenContext == null ? Set.of() : VanillaStructureLoot.SUPPORTED_STRUCTURES.stream()
+                .filter(structure -> VanillaStructureLoot.getLootTables(structure).stream()
+                    .map(vanillaLootTables::get)
+                    .anyMatch(lootTableContext -> lootTableContext != null && itemPredicate.mayGenerate(lootTableContext)))
+                .collect(Collectors.toSet());
+
             List<StructureIterationState> structureStates = LOOT_SUPPORTED_STRUCTURES.stream()
+                .filter(structure -> VanillaStructureLoot.isSupported(structure, version) ? vanillaStructures.contains(structure) : isLootSupported(structure, version))
                 .<MemorySegment>mapMulti((s, consumer) -> {
                     MemorySegment structureConfig = StructureConfig.allocate(arena);
                     if (Cubiomes.getStructureConfig(s, version, structureConfig) != 0) {
@@ -383,6 +404,7 @@ public class LocateCommand {
             MemorySegment structureVariant = StructureVariant.allocate(arena);
             MemorySegment structureSaltConfig = StructureSaltConfig.allocate(arena);
             int[] found = {0};
+            int[] unpredictableChests = {0};
 
             /*
              * To locate loot closest to the player, all structures
@@ -392,28 +414,28 @@ public class LocateCommand {
              * sizes. That means some structures appear more often
              * than others. To this end, the below code intends to
              * loop over structures with smaller region sizes more
-             * often.
+             * often. The distance grows by the smallest region size,
+             * so that loot is found roughly in order of distance.
              */
-            for (int stateIndex = 0, radius = 0;; stateIndex++) {
+            for (int stateIndex = 0, distance = 0;; stateIndex++) {
                 if (structureStates.isEmpty()) {
                     throw CommandExceptions.LOOT_NOT_AVAILABLE_EXCEPTION.create();
                 }
                 if (stateIndex >= structureStates.size()) {
                     stateIndex = 0;
-                    radius++;
+                    distance += StructureConfig.regionSize(structureStates.getFirst().structureConfig) << 4;
                 }
                 StructureIterationState state = structureStates.get(stateIndex);
                 MemorySegment structureConfig = state.structureConfig;
                 int structure = StructureConfig.structType(structureConfig);
 
                 int regionSize = StructureConfig.regionSize(structureConfig) << 4;
-                int maxRegionSize = StructureConfig.regionSize(structureStates.getLast().structureConfig) << 4;
 
                 int previouslyFound = found[0];
                 List<BlockPos> aggregatedLootPositions = new ArrayList<>();
                 while (true) {
-                    if (state.iterator.getX() * regionSize > center.getX() + radius * maxRegionSize
-                        || state.iterator.getZ() * regionSize > center.getZ() + radius * maxRegionSize) {
+                    if (state.iterator.getX() * regionSize > center.getX() + distance
+                        || state.iterator.getZ() * regionSize > center.getZ() + distance) {
                         break;
                     }
 
@@ -423,6 +445,27 @@ public class LocateCommand {
                         }
                         int posX = Pos.x(structurePos);
                         int posZ = Pos.z(structurePos);
+                        if (vanillaStructures.contains(structure)) {
+                            List<SimulatedChest> chests = VanillaStructureLoot.getChests(worldgenContext, structure, posX, posZ, (lootTable, lootSeed) -> countMatchingItems(vanillaLootTables, lootTable, lootSeed, itemPredicate) > 0);
+                            if (chests == null) {
+                                return;
+                            }
+                            for (SimulatedChest chest : chests) {
+                                if (chest.lootSeed().isEmpty()) {
+                                    MemorySegment lootTableContext = vanillaLootTables.get(chest.lootTable());
+                                    if (lootTableContext != null && itemPredicate.mayGenerate(lootTableContext)) {
+                                        unpredictableChests[0]++;
+                                    }
+                                    continue;
+                                }
+                                int foundInChest = countMatchingItems(vanillaLootTables, chest.lootTable(), chest.lootSeed().getAsLong(), itemPredicate);
+                                if (foundInChest > 0) {
+                                    found[0] += foundInChest;
+                                    aggregatedLootPositions.add(chest.pos());
+                                }
+                            }
+                            return;
+                        }
                         int biome = Cubiomes.getBiomeAt(generator, 4, posX >> 2, 320 >> 2, posZ >> 2);
                         Cubiomes.getVariant(structureVariant, structure, version, seed.seed(), posX, posZ, biome);
                         biome = StructureVariant.biome(structureVariant) != -1 ? StructureVariant.biome(structureVariant) : biome;
@@ -450,7 +493,7 @@ public class LocateCommand {
                                 } else {
                                     lootTableContext = ltcPtr.get(ValueLayout.ADDRESS, 0).reinterpret(LootTableContext.sizeof());
                                 }
-                                if (lootTableContext == null || Cubiomes.has_item(lootTableContext, itemPredicate.item()) == 0) {
+                                if (lootTableContext == null || !itemPredicate.mayGenerate(lootTableContext)) {
                                     Set<String> structureIgnoredLootTables = ignoredLootTables.computeIfAbsent(structure, _ -> new HashSet<>());
                                     structureIgnoredLootTables.add(lootTable.getString(0));
                                     // if structure has no loot tables with the desired item, remove structure from state loop
@@ -462,13 +505,7 @@ public class LocateCommand {
                                 Cubiomes.set_loot_prng_type(lootTableContext, Cubiomes.JAVA_RANDOM());
                                 Cubiomes.set_loot_seed(lootTableContext, lootSeeds.getAtIndex(Cubiomes.C_LONG_LONG, j));
                                 Cubiomes.generate_loot(lootTableContext);
-                                int lootCount = LootTableContext.generated_item_count(lootTableContext);
-                                for (int k = 0; k < lootCount; k++) {
-                                    MemorySegment itemStack = ItemStack.asSlice(LootTableContext.generated_items(lootTableContext), k);
-                                    if (Cubiomes.get_global_item_id(lootTableContext, ItemStack.item(itemStack)) == itemPredicate.item() && itemPredicate.enchantmensPredicate().test(itemStack)) {
-                                        foundInStructure += ItemStack.count(itemStack);
-                                    }
-                                }
+                                foundInStructure += countMatchingItems(lootTableContext, itemPredicate);
                             }
                         }
                         if (foundInStructure > 0) {
@@ -491,16 +528,42 @@ public class LocateCommand {
                 int newlyFound = found[0] - previouslyFound;
                 if (newlyFound > 0) {
                     String structureName = Cubiomes.struct2str(StructureConfig.structType(structureConfig)).getString(0);
-                    source.getClient().schedule(() -> source.sendFeedback(Component.translatable("command.locate.loot.foundAtStructure", accent(String.valueOf(newlyFound)), structureName, ExtraComponentUtils.formatXZCollection(aggregatedLootPositions))));
+                    // for structures simulated using vanilla world generation, the exact chest positions are known
+                    Component positions = vanillaStructures.contains(structure) ? ExtraComponentUtils.formatXYZCollection(aggregatedLootPositions) : ExtraComponentUtils.formatXZCollection(aggregatedLootPositions);
+                    source.getClient().schedule(() -> source.sendFeedback(Component.translatable("command.locate.loot.foundAtStructure", accent(String.valueOf(newlyFound)), structureName, positions)));
                 }
                 if (found[0] >= amount) {
                     break;
                 }
             }
-            String itemName = Cubiomes.global_id2item_name(itemPredicate.item(), version).getString(0);
-            source.getClient().schedule(() -> source.sendFeedback(Component.translatable("command.locate.loot.totalFound", accent(String.valueOf(found[0])), itemName)));
+            if (unpredictableChests[0] > 0) {
+                source.getClient().schedule(() -> source.sendFeedback(Component.translatable("command.locate.loot.unpredictableChests", accent(String.valueOf(unpredictableChests[0])))));
+            }
+            source.getClient().schedule(() -> source.sendFeedback(Component.translatable("command.locate.loot.totalFound", accent(String.valueOf(found[0])), itemPredicate.itemName())));
             return found[0];
         }
+    }
+
+    private static int countMatchingItems(VanillaLootTables vanillaLootTables, Identifier lootTable, long lootSeed, EnchantedItem itemPredicate) {
+        MemorySegment lootTableContext = vanillaLootTables.get(lootTable);
+        if (lootTableContext == null || !itemPredicate.mayGenerate(lootTableContext)) {
+            return 0;
+        }
+        Cubiomes.set_loot_seed(lootTableContext, lootSeed);
+        Cubiomes.generate_loot(lootTableContext);
+        return countMatchingItems(lootTableContext, itemPredicate);
+    }
+
+    private static int countMatchingItems(MemorySegment lootTableContext, EnchantedItem itemPredicate) {
+        int count = 0;
+        int lootCount = LootTableContext.generated_item_count(lootTableContext);
+        for (int i = 0; i < lootCount; i++) {
+            MemorySegment itemStack = ItemStack.asSlice(LootTableContext.generated_items(lootTableContext), i);
+            if (itemPredicate.test(lootTableContext, itemStack)) {
+                count += ItemStack.count(itemStack);
+            }
+        }
+        return count;
     }
 
     private static int locateSpawn(CustomClientCommandSource source) throws CommandSyntaxException {

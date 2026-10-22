@@ -52,13 +52,15 @@ public class ChestLootWidget {
             Component pieceNameComponent = Component.translatable("seedMap.chestLoot.extraInfo.pieceName", accent(chestData.pieceName()));
             tooltips.add(ClientTooltipComponent.create(pieceNameComponent.getVisualOrderText()));
             BlockPos chestPos = chestData.chestPos();
-            Component chestPosComponent = Component.translatable("seedMap.chestLoot.extraInfo.chestPos", accent("x: %d, z: %d".formatted(chestPos.getX(), chestPos.getZ())));
+            String chestPosString = chestData.knownHeight() ? "x: %d, y: %d, z: %d".formatted(chestPos.getX(), chestPos.getY(), chestPos.getZ()) : "x: %d, z: %d".formatted(chestPos.getX(), chestPos.getZ());
+            Component chestPosComponent = Component.translatable("seedMap.chestLoot.extraInfo.chestPos", accent(chestPosString));
             tooltips.add(ClientTooltipComponent.create(chestPosComponent.getVisualOrderText()));
             String lootTable = chestData.lootTable();
             Component lootTableComponent = Component.translatable("seedMap.chestLoot.extraInfo.lootTable", accent(lootTable));
             tooltips.add(ClientTooltipComponent.create(lootTableComponent.getVisualOrderText()));
-            long lootSeed = chestData.lootSeed();
-            Component lootSeedComponent = Component.translatable("seedMap.chestLoot.extraInfo.lootSeed", accent(Long.toString(lootSeed)));
+            Component lootSeedComponent = chestData.lootSeed().isPresent()
+                ? Component.translatable("seedMap.chestLoot.extraInfo.lootSeed", accent(Long.toString(chestData.lootSeed().getAsLong())))
+                : Component.translatable("seedMap.chestLoot.extraInfo.lootSeedUnpredictable");
             tooltips.add(ClientTooltipComponent.create(lootSeedComponent.getVisualOrderText()));
             this.extraChestInfo.add(tooltips);
         }

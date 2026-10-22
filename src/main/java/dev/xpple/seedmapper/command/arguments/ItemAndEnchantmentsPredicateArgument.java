@@ -3,6 +3,7 @@ package dev.xpple.seedmapper.command.arguments;
 import com.github.cubiomes.Cubiomes;
 import com.github.cubiomes.EnchantInstance;
 import com.github.cubiomes.ItemStack;
+import com.github.cubiomes.LootTableContext;
 import com.google.common.collect.ImmutableMap;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.StringReader;
@@ -42,20 +43,18 @@ public class ItemAndEnchantmentsPredicateArgument implements ArgumentType<ItemAn
 
     private static final SimpleCommandExceptionType EXPECTED_WITH_WITHOUT_EXCEPTION = new SimpleCommandExceptionType(Component.translatable("commands.exceptions.expectedWithWithout"));
 
-    private static final Map<String, Integer> ITEMS = IntStream.range(0, Cubiomes.NUM_ITEMS()).boxed()
-        .collect(Collectors.toUnmodifiableMap(item -> {
-            String name = Cubiomes.global_id2item_name(item, Cubiomes.MC_NEWEST()).getString(0);
-            String prefix = Identifier.DEFAULT_NAMESPACE + ':';
-            return name.startsWith(prefix) ? name.substring(prefix.length()) : name;
-        }, item -> item));
+    // items known to Cubiomes have an id that is consistent across versions
+    private static final Map<Identifier, Integer> CUBIOMES_ITEMS = IntStream.range(0, Cubiomes.NUM_ITEMS()).boxed()
+        .collect(Collectors.toUnmodifiableMap(item -> Identifier.parse(Cubiomes.global_id2item_name(item, Cubiomes.MC_NEWEST()).getString(0)), item -> item));
 
-    public static final Map<Integer, Item> ITEM_ID_TO_MC = IntStream.range(0, Cubiomes.NUM_ITEMS()).boxed()
-        .collect(Collectors.toUnmodifiableMap(item -> item, item -> {
-            String name = Cubiomes.global_id2item_name(item, Cubiomes.MC_NEWEST()).getString(0);
-            Identifier identifier = Identifier.parse(name);
-            Optional<Item> optionalItem = BuiltInRegistries.ITEM.getOptional(identifier);
-            return optionalItem.orElseThrow(() -> new NoSuchElementException("Unknown identifier " + identifier));
+    public static final Map<Integer, Item> ITEM_ID_TO_MC = CUBIOMES_ITEMS.entrySet().stream()
+        .collect(Collectors.toUnmodifiableMap(Map.Entry::getValue, entry -> {
+            Optional<Item> optionalItem = BuiltInRegistries.ITEM.getOptional(entry.getKey());
+            return optionalItem.orElseThrow(() -> new NoSuchElementException("Unknown identifier " + entry.getKey()));
         }));
+
+    private static final Identifier ENCHANTED_BOOK = Identifier.withDefaultNamespace("enchanted_book");
+    private static final Identifier BOOK = Identifier.withDefaultNamespace("book");
 
     //<editor-fold defaultstate="collapsed" desc="private static final Map<String, Integer> ENCHANTMENTS;">
     private static final Map<String, Integer> ENCHANTMENTS = ImmutableMap.<String, Integer>builder()
@@ -199,11 +198,24 @@ public class ItemAndEnchantmentsPredicateArgument implements ArgumentType<ItemAn
         }
 
         private EnchantedItem parse() throws CommandSyntaxException {
-            int item = parseItem();
+            Identifier item = parseItem();
+            Identifier lootItem;
             // Predicate<ItemStack>
-            Predicate<MemorySegment> predicate = _ -> true;
+            Predicate<MemorySegment> predicate;
+            if (item.equals(ENCHANTED_BOOK)) {
+                // loot tables enchant books, which turns them into enchanted books
+                lootItem = BOOK;
+                predicate = itemStack -> ItemStack.enchantment_count(itemStack) > 0;
+            } else if (item.equals(BOOK)) {
+                lootItem = BOOK;
+                predicate = itemStack -> ItemStack.enchantment_count(itemStack) == 0;
+            } else {
+                lootItem = item;
+                predicate = _ -> true;
+            }
+            int cubiomesItem = CUBIOMES_ITEMS.getOrDefault(lootItem, -1);
             if (!reader.canRead()) {
-                return new EnchantedItem(item, predicate);
+                return new EnchantedItem(item, lootItem, cubiomesItem, predicate);
             }
             while (true) {
                 readWhitespace();
@@ -243,21 +255,21 @@ public class ItemAndEnchantmentsPredicateArgument implements ArgumentType<ItemAn
                 }
             }
 
-            return new EnchantedItem(item, predicate);
+            return new EnchantedItem(item, lootItem, cubiomesItem, predicate);
         }
 
-        private int parseItem() throws CommandSyntaxException {
+        private Identifier parseItem() throws CommandSyntaxException {
             int cursor = reader.getCursor();
             suggestor = suggestions -> {
                 SuggestionsBuilder builder = suggestions.createOffset(cursor);
-                SharedSuggestionProvider.suggest(ITEMS.keySet(), builder);
+                SharedSuggestionProvider.suggest(BuiltInRegistries.ITEM.keySet().stream()
+                    .map(identifier -> identifier.getNamespace().equals(Identifier.DEFAULT_NAMESPACE) ? identifier.getPath() : identifier.toString()), builder);
                 suggestions.add(builder);
             };
-            String itemString = reader.readUnquotedString();
-            Integer item = ITEMS.get(itemString);
-            if (item == null) {
+            Identifier item = Identifier.read(reader);
+            if (!BuiltInRegistries.ITEM.containsKey(item)) {
                 reader.setCursor(cursor);
-                throw CommandExceptions.UNKNOWN_ITEM_EXCEPTION.create(itemString);
+                throw CommandExceptions.UNKNOWN_ITEM_EXCEPTION.create(item.toString());
             }
             return item;
         }
@@ -309,6 +321,43 @@ public class ItemAndEnchantmentsPredicateArgument implements ArgumentType<ItemAn
         }
     }
 
-    public record EnchantedItem(int item, Predicate<MemorySegment> enchantmensPredicate) {
+    /**
+     * @param item the item as specified by the user
+     * @param lootItem the item as it is generated by loot tables
+     * @param cubiomesItem the Cubiomes id of the loot item, or {@code -1} if Cubiomes does not know the item
+     * @param enchantmentsPredicate the predicate on the generated item stack
+     */
+    public record EnchantedItem(Identifier item, Identifier lootItem, int cubiomesItem, Predicate<MemorySegment> enchantmentsPredicate) {
+        public String itemName() {
+            return this.item.toString();
+        }
+
+        /**
+         * @return whether the loot table can generate the item
+         */
+        public boolean mayGenerate(MemorySegment lootTableContext) {
+            int itemCount = LootTableContext.item_count(lootTableContext);
+            for (int itemId = 0; itemId < itemCount; itemId++) {
+                if (this.isLootItem(lootTableContext, itemId)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * @return whether the generated item stack matches
+         */
+        public boolean test(MemorySegment lootTableContext, MemorySegment itemStack) {
+            return this.isLootItem(lootTableContext, ItemStack.item(itemStack)) && this.enchantmentsPredicate.test(itemStack);
+        }
+
+        private boolean isLootItem(MemorySegment lootTableContext, int itemId) {
+            if (this.cubiomesItem != -1) {
+                return Cubiomes.get_global_item_id(lootTableContext, itemId) == this.cubiomesItem;
+            }
+            // items unknown to Cubiomes can only be identified by their name
+            return this.lootItem.toString().equals(Cubiomes.get_item_name(lootTableContext, itemId).getString(0));
+        }
     }
 }
